@@ -123,11 +123,88 @@ test('Hide folds the band to one line with Show, on every surface, and the choic
     const ui = await $.ui.mount({ ...BAND, surface })
     await ui.press({ key: 'bookmark-hide' })
     expect(await ui.find({ key: 'bookmark-show' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /Build the bookmark band/ })).toBeUndefined()
+    // Folded, one line still names the goal; the rest of the note is gone.
+    expect((await ui.find({ type: 'Text', text: /Build the bookmark band/ }))?.text).toBe('▸ Working on: Build the bookmark band for my sessions')
+    expect(await ui.find({ type: 'Text', text: /Last update/ })).toBeUndefined()
     await ui.press({ key: 'bookmark-show' })
-    expect(await ui.find({ type: 'Text', text: /Build the bookmark band/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Last update/ })).toBeDefined()
     await ui.unmount()
   }
+})
+
+const note = ($: Parameters<TestBody>[0], ask: string | undefined, kind: 'new' | 'detour' | 'done') =>
+  $.tool.call({ tool: TOOL, ...(ask === undefined ? {} : { ask }), kind } as never)
+
+test('a detour parks the goal with where it stood, and done brings it back with an ask to return', async ($, on) => {
+  const { clock, contexts } = world(on)
+  await start($)
+  await note($, 'Build the bookmark band', 'new')
+  await $.turn.complete(answered('Band drawn above the prompt.'))
+
+  const parked = await note($, 'Publish the repo', 'detour')
+  expect(parked).toMatchObject({ result: 'Bookmark band updated. Parked: "Build the bookmark band".' })
+  await clock.advance(5 * 60_000)
+
+  for (const surface of SURFACES) {
+    expect(await text($, surface, /Parked:/)).toBe('Parked: Build the bookmark band · 5m ago')
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect(await ui.find({ key: 'bookmark-resume' })).toBeDefined()
+    await ui.unmount()
+  }
+
+  await $.prompt.submit(typed('How do I share it with the team?'))
+  expect(contexts.at(-1)?.at(-1)).toContain('Parked, unfinished: "Build the bookmark band" (5m ago)')
+  expect(contexts.at(-1)?.at(-1)).toContain('kind "done"')
+
+  const done = await note($, undefined, 'done')
+  expect(done).toMatchObject({ result: expect.stringContaining('Back in "Working on": "Build the bookmark band", parked 5m ago.') })
+  expect(done).toMatchObject({ result: expect.stringContaining('Its last update was: "Band drawn above the prompt."') })
+  expect(done).toMatchObject({ result: expect.stringContaining('Ask the user whether to go back to it now.') })
+
+  expect(await text($, 'vscode', /bookmark band/)).toBe('Build the bookmark band')
+  expect(await text($, 'vscode', /Band drawn/)).toBe('Band drawn above the prompt.')
+  expect(await text($, 'vscode', /Parked:/)).toBeUndefined()
+})
+
+test('"new" replaces the goal and keeps what is parked; "done" with nothing parked changes nothing', async ($, on) => {
+  world(on)
+  await start($)
+  await note($, 'Goal A', 'new')
+  await note($, 'Goal B', 'detour')
+  expect(await note($, 'Goal C', 'new')).toMatchObject({ result: 'Bookmark band updated. Still parked: "Goal A".' })
+  expect(await text($, 'terminal', /Goal C/)).toBe('Goal C')
+  expect(await text($, 'terminal', /Parked:/)).toContain('Parked: Goal A')
+
+  await note($, undefined, 'done')
+  expect(await text($, 'terminal', /Goal A/)).toBe('Goal A')
+  expect(await note($, undefined, 'done')).toMatchObject({ result: 'Nothing is parked; the band is unchanged.' })
+  expect(await text($, 'terminal', /Goal A/)).toBe('Goal A')
+  expect(await note($, undefined, 'new')).toMatchObject({ deny: 'ask must be one non-empty line of text.' })
+})
+
+test('Resume swaps the current goal with the parked one, the folded line counts them, and /bookmark manages the list', async ($, on) => {
+  world(on)
+  await start($)
+  // A typed ask first: its note has no parked list, as one saved before parking existed.
+  await $.prompt.submit(typed('Fix the export button on reports'))
+  await note($, 'Answer the pricing question', 'detour')
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'vscode' })
+  await ui.press({ key: 'bookmark-resume' })
+  await ui.unmount()
+  expect(await text($, 'vscode', /export button/)).toBe('Fix the export button on reports')
+  expect(await text($, 'vscode', /Parked:/)).toContain('Parked: Answer the pricing question')
+
+  const RUN = { command: 'bookmark', args: 'parked', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } } as const
+  expect(await $.command.run(RUN)).toMatchObject({ text: expect.stringContaining('Parked:\n1. Answer the pricing question (parked') })
+
+  await $.command.run({ ...RUN, args: 'hide' })
+  expect(await text($, 'vscode', /▸/)).toBe('▸ Working on: Fix the export button on reports · 1 parked')
+  await $.command.run({ ...RUN, args: 'show' })
+
+  expect(await $.command.run({ ...RUN, args: 'drop 1' })).toMatchObject({ text: 'Dropped: Answer the pricing question' })
+  expect(await $.command.run(RUN)).toMatchObject({ text: 'Nothing is parked.' })
+  expect(await $.command.run({ ...RUN, args: 'resume' })).toMatchObject({ text: 'No parked goal with that number.' })
 })
 
 test('a hide stored by an earlier chat is restored at start', async ($, on) => {

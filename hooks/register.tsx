@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PromptSubmitInput, Register } from 'claude-code'
 
-import type { AskSource, Entry } from '../types'
+import type { AskSource, Entry, Parked } from '../types'
 
 // Bookmark: a box above the prompt that says what this chat is working on and
 // where it stands, so an old, resumed or long chat can be picked up without
@@ -11,6 +11,11 @@ import type { AskSource, Entry } from '../types'
 // a message starts or changes the work; until it does, the last substantive
 // message typed at the prompt stands in. "Last update" is the first line of
 // Claude's final reply each turn.
+//
+// A detour parks the goal it interrupts, with where that goal stood. When the
+// detour is done the newest parked goal comes back, and Claude asks whether to
+// return to it. A goal leaves the parked list only when it is finished or the
+// user drops it: changing topic never loses one.
 //
 // The entry is kept with the conversation (lasts: 'transcript'): a resume
 // brings it back and /clear starts without it. Each chat shows only its own
@@ -31,6 +36,8 @@ const TOOL = 'mcp__bookmark__note'
 const HIDDEN_KEY = 'isHidden'
 const ASK_MAX = 300
 const STATUS_MAX = 1000
+const PARKED_MAX = 20
+const PARKED_IN_HINT = 3
 const MIN_WORDS = 3
 const ACK_MAX_WORDS = 5
 const ACK = /^(y|yes|yep|yeah|ok|okay|k|sure|go|go ahead|do it|continue|proceed|next|thanks|thank you|ty|no|nope|stop|wait|done|lgtm|sounds good|perfect|great|ship it|merge it|push it)\b/i
@@ -42,13 +49,19 @@ const SKIP_COMMANDS = new Set([
 const OWN_ORIGINS = new Set(['composer', 'bridge'])
 const NOTHING_YET = 'nothing yet'
 
+type NoteKind = 'new' | 'detour' | 'done'
+const KINDS: readonly NoteKind[] = ['new', 'detour', 'done']
+
 const TOOL_DESCRIPTION = [
   'Sets the "Working on" line of the Bookmark band, which the user sees above their prompt so they can pick up',
   'an old or resumed chat without asking where things stand. Call it when their message starts a new',
   'piece of work or changes the overall goal, with `ask`: one plain line, under 90 characters, naming',
-  'that goal in their terms (for example "Build a collapsible last-ask band above token-weather").',
-  'Do not call it for follow-up questions, acknowledgements or steps within the same work.',
-  'The "Last update" line is taken from the first line of your final reply each turn.',
+  'that goal in their terms (for example "Build a collapsible last-ask band above token-weather"),',
+  'and `kind`: "detour" when the current goal is unfinished and being set aside (it is parked and shown),',
+  '"new" when the current goal is finished or the user dropped it. When a detour is finished and goals are',
+  'parked, call it with kind "done" and no ask: the newest parked goal comes back, and you then ask the',
+  'user whether to return to it. Do not call it for follow-up questions, acknowledgements or steps within',
+  'the same work. The "Last update" line is taken from the first line of your final reply each turn.',
 ].join(' ')
 
 // The name the band's rows carry for this mod: its AbovePrompt hook's
@@ -69,14 +82,32 @@ function ago(ms: number): string {
   return `${Math.floor(hours / 24)}d ago`
 }
 
-/** A restored or stored value is checked before it is drawn: the transcript file can be edited. */
+function isSource(value: unknown): value is AskSource {
+  return value === 'claude' || value === 'auto'
+}
+
+/** A restored value is checked before it is drawn: the transcript file can be edited. */
+function isParked(value: unknown): value is Parked {
+  const v = value as Parked | null
+  return (
+    typeof v === 'object' && v !== null &&
+    typeof v.ask === 'string' && isSource(v.askSource) && typeof v.askAt === 'number' &&
+    typeof v.status === 'string' && typeof v.statusAt === 'number' && typeof v.parkedAt === 'number'
+  )
+}
+
 function isEntry(value: unknown): value is Entry {
   const v = value as Entry | null
   return (
     typeof v === 'object' && v !== null &&
-    typeof v.ask === 'string' && (v.askSource === 'claude' || v.askSource === 'auto') &&
+    typeof v.ask === 'string' && isSource(v.askSource) &&
     typeof v.askAt === 'number' && typeof v.status === 'string' && typeof v.statusAt === 'number'
   )
+}
+
+/** The parked goals of a note, newest first; a note saved before parking existed has none. */
+function parkedOf(note: Entry): Parked[] {
+  return Array.isArray(note.parked) ? note.parked.filter(isParked) : []
 }
 
 async function currentEntry($: EngineInterface): Promise<Entry | null> {
@@ -136,28 +167,78 @@ function firstLine(answer: string): string {
 
 const EMPTY: Entry = { ask: '', askSource: 'auto', askAt: 0, status: '', statusAt: 0 }
 
-async function setAsk($: EngineInterface, ask: string, source: AskSource): Promise<void> {
-  const at = await $.clock.now()
-  await update(
-    $,
-    entry,
-    was => {
-      const base = isEntry(was) ? was : EMPTY
-      // A message never replaces the goal Claude wrote; only Claude's next note does.
-      if (source === 'auto' && base.askSource === 'claude') return base
-      return { ...base, ask, askSource: source, askAt: at }
-    },
-    { lasts: 'transcript' },
-  )
+function toParked(note: Entry, at: number): Parked {
+  return { ask: note.ask, askSource: note.askSource, askAt: note.askAt, status: note.status, statusAt: note.statusAt, parkedAt: at }
+}
+
+function fromParked(goal: Parked, parked: readonly Parked[]): Entry {
+  return { ask: goal.ask, askSource: goal.askSource, askAt: goal.askAt, status: goal.status, statusAt: goal.statusAt, parked: [...parked] }
+}
+
+/** The current goal parked on top of the rest, unless there is none to park. */
+function withCurrentParked(note: Entry, rest: readonly Parked[], at: number): Parked[] {
+  return (note.ask === '' ? [...rest] : [toParked(note, at), ...rest]).slice(0, PARKED_MAX)
+}
+
+const quoted = (goals: readonly Parked[]) => goals.map(goal => `"${goal.ask}"`).join(', ')
+
+/** What a note from Claude makes of the entry, and what the tool tells Claude back. */
+function planNote(base: Entry, kind: NoteKind, ask: string, at: number): { next: Entry; message: string } {
+  const parked = parkedOf(base)
+  if (kind === 'done') {
+    const [back, ...rest] = parked
+    if (back === undefined) return { next: base, message: 'Nothing is parked; the band is unchanged.' }
+    const stood = back.status === '' ? '' : ` Its last update was: "${back.status}".`
+    return {
+      next: fromParked(back, rest),
+      message: `Marked done. Back in "Working on": "${back.ask}", parked ${ago(at - back.parkedAt)}.${stood} Ask the user whether to go back to it now.`,
+    }
+  }
+  if (kind === 'detour') {
+    const next: Entry = { ...base, ask, askSource: 'claude', askAt: at, parked: withCurrentParked(base, parked, at) }
+    const message = base.ask === '' ? 'Bookmark band updated.' : `Bookmark band updated. Parked: "${base.ask}".`
+    return { next, message }
+  }
+  const message = parked.length === 0 ? 'Bookmark band updated.' : `Bookmark band updated. Still parked: ${quoted(parked)}.`
+  return { next: { ...base, ask, askSource: 'claude', askAt: at, parked }, message }
+}
+
+async function saveEntry($: EngineInterface, next: Entry | null): Promise<void> {
+  await update($, entry, () => next, { lasts: 'transcript' })
+}
+
+async function setAsk($: EngineInterface, ask: string): Promise<void> {
+  const base = (await currentEntry($)) ?? EMPTY
+  // A message never replaces the goal Claude wrote; only Claude's next note does.
+  if (base.askSource === 'claude') return
+  await saveEntry($, { ...base, ask, askSource: 'auto', askAt: await $.clock.now() })
 }
 
 async function setStatus($: EngineInterface, status: string): Promise<void> {
-  const at = await $.clock.now()
-  await update($, entry, was => ({ ...(isEntry(was) ? was : EMPTY), status, statusAt: at }), { lasts: 'transcript' })
+  const base = (await currentEntry($)) ?? EMPTY
+  await saveEntry($, { ...base, status, statusAt: await $.clock.now() })
 }
 
-async function clearEntry($: EngineInterface): Promise<void> {
-  await update($, entry, () => null, { lasts: 'transcript' })
+/** The user picks a parked goal to work on: it swaps places with the current one. */
+async function resumeParked($: EngineInterface, index: number): Promise<string | null> {
+  const base = await currentEntry($)
+  if (base === null) return null
+  const parked = parkedOf(base)
+  const pick = parked[index]
+  if (pick === undefined) return null
+  const rest = parked.filter((_, i) => i !== index)
+  await saveEntry($, fromParked(pick, withCurrentParked(base, rest, await $.clock.now())))
+  return pick.ask
+}
+
+async function dropParked($: EngineInterface, index: number): Promise<string | null> {
+  const base = await currentEntry($)
+  if (base === null) return null
+  const parked = parkedOf(base)
+  const pick = parked[index]
+  if (pick === undefined) return null
+  await saveEntry($, { ...base, parked: parked.filter((_, i) => i !== index) })
+  return pick.ask
 }
 
 async function setHidden($: EngineInterface, hidden: boolean): Promise<void> {
@@ -168,7 +249,6 @@ async function setHidden($: EngineInterface, hidden: boolean): Promise<void> {
     // Hidden for this chat; only the choice for the next one is lost.
   }
 }
-
 
 async function closeOldPane($: EngineInterface): Promise<void> {
   try {
@@ -186,22 +266,38 @@ async function storedValue($: EngineInterface, key: string): Promise<unknown> {
   }
 }
 
-/** What the model reads beside a typed prompt: the goal the band shows, and when to change it. */
-function hint(now: Entry | null): string {
-  if (now?.askSource === 'claude' && now.ask !== '') {
-    return `Bookmark band (shown above the user's prompt) says this chat is working on: "${now.ask}". If this message starts different work or changes that goal, call ${TOOL} with a new one-line ask; otherwise leave it.`
-  }
-  return `Bookmark band (shown above the user's prompt) has no goal from you yet. If this message starts real work, call ${TOOL} with a one-line ask naming the overarching goal.`
+/** What the model reads beside a typed prompt: the goal the band shows, what is parked, and when to change it. */
+function hint(now: Entry | null, at: number): string {
+  const goal = now?.askSource === 'claude' && now.ask !== ''
+    ? `says this chat is working on: "${now.ask}".`
+    : 'has no goal from you yet.'
+  const parked = now === null ? [] : parkedOf(now)
+  const shown = parked.slice(0, PARKED_IN_HINT).map(p => `"${p.ask}" (${ago(at - p.parkedAt)})`).join('; ')
+  const more = parked.length > PARKED_IN_HINT ? ` and ${parked.length - PARKED_IN_HINT} more` : ''
+  const parkedText = parked.length === 0
+    ? ''
+    : ` Parked, unfinished: ${shown}${more}. When the current goal is finished, call ${TOOL} with kind "done" and ask the user whether to go back to the parked goal.`
+  return `Bookmark band (shown above the user's prompt) ${goal}${parkedText} If this message starts different work, call ${TOOL}: kind "detour" if the current goal is unfinished and set aside, "new" if it is finished or dropped. Otherwise leave it.`
+}
+
+function parkedList(parked: readonly Parked[], at: number): string {
+  return parked.map((p, i) => `${i + 1}. ${p.ask} (parked ${ago(at - p.parkedAt)})`).join('\n')
 }
 
 function fullText(now: Entry | null, at: number): string {
-  if (now !== null) {
-    const by = now.askSource === 'claude' ? 'set by Claude' : 'from your last message'
-    const ask = now.ask === '' ? NOTHING_YET : `${now.ask} (${by}, ${ago(at - now.askAt)})`
-    const status = now.status === '' ? NOTHING_YET : `${now.status} (${ago(at - now.statusAt)})`
-    return `Working on: ${ask}\nLast update: ${status}`
-  }
-  return 'Nothing recorded for this chat yet.'
+  if (now === null) return 'Nothing recorded for this chat yet.'
+  const by = now.askSource === 'claude' ? 'set by Claude' : 'from your last message'
+  const ask = now.ask === '' ? NOTHING_YET : `${now.ask} (${by}, ${ago(at - now.askAt)})`
+  const status = now.status === '' ? NOTHING_YET : `${now.status} (${ago(at - now.statusAt)})`
+  const parked = parkedOf(now)
+  const parkedText = parked.length === 0 ? '' : `\nParked:\n${parkedList(parked, at)}`
+  return `Working on: ${ask}\nLast update: ${status}${parkedText}`
+}
+
+/** "/bookmark resume 2" names the second parked goal; no number means the newest. */
+function pickIndex(arg: string): number {
+  const n = Number.parseInt(arg, 10)
+  return Number.isFinite(n) && n >= 1 ? n - 1 : 0
 }
 
 export const register: Register = on => {
@@ -212,8 +308,10 @@ export const register: Register = on => {
         description: TOOL_DESCRIPTION,
         inputSchema: {
           type: 'object',
-          properties: { ask: { type: 'string', description: 'One plain line naming the overall goal.' } },
-          required: ['ask'],
+          properties: {
+            ask: { type: 'string', description: 'One plain line naming the overall goal. Leave out for kind "done".' },
+            kind: { type: 'string', enum: [...KINDS], description: '"detour", "new" or "done"; "new" when left out.' },
+          },
         },
         isReadOnly: true,
         isConcurrencySafe: true,
@@ -222,7 +320,10 @@ export const register: Register = on => {
       // No tool: the band falls back to the last typed message.
     }
     try {
-      await $.command.register({ name: 'bookmark', description: 'Show the full Bookmark note; /bookmark hide, show or clear' })
+      await $.command.register({
+        name: 'bookmark',
+        description: 'Show the full Bookmark note; /bookmark hide, show, clear, parked, resume [n] or drop [n]',
+      })
     } catch {
       // The band and its buttons still work without the command.
     }
@@ -237,22 +338,26 @@ export const register: Register = on => {
     if (e.isMeta || !OWN_ORIGINS.has(e.origin.kind)) return next(e)
     try {
       const ask = typedAsk(e)
-      if (ask !== null) await setAsk($, ask, 'auto')
+      if (ask !== null) await setAsk($, ask)
     } catch {
       // The prompt goes on whatever the band does.
     }
     if (e.command) return next(e)
     const now = await currentEntry($).catch(() => null)
-    return next({ ...e, context: [...(e.context ?? []), hint(now)] })
+    return next({ ...e, context: [...(e.context ?? []), hint(now, await $.clock.now())] })
   })
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
-    const ask = (e as { ask?: unknown }).ask
-    if (typeof ask !== 'string' || ask.trim() === '') {
+    const input = e as { ask?: unknown; kind?: unknown }
+    const kind: NoteKind = KINDS.find(k => k === input.kind) ?? 'new'
+    const ask = typeof input.ask === 'string' ? clip(input.ask, ASK_MAX) : ''
+    if (kind !== 'done' && ask === '') {
       return { deny: 'ask must be one non-empty line of text.' }
     }
-    await setAsk($, clip(ask, ASK_MAX), 'claude')
-    return { result: 'Bookmark band updated.' as never }
+    const at = await $.clock.now()
+    const { next, message } = planNote((await currentEntry($)) ?? EMPTY, kind, ask, at)
+    await saveEntry($, next)
+    return { result: message as never }
   }).catch(() => ({ deny: 'The Bookmark band could not be updated.' }))
 
   // The main loop's answers only; a subagent's report is not where things stand.
@@ -271,18 +376,31 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'bookmark' }, async ($, e) => {
-    const arg = e.args.trim().toLowerCase()
-    if (arg === 'hide') {
+    const [word = '', rest = ''] = e.args.trim().toLowerCase().split(/\s+(.*)/)
+    if (word === 'hide') {
       await setHidden($, true)
       return { text: 'Bookmark hidden. Run /bookmark show or press Show to bring it back.' }
     }
-    if (arg === 'show') {
+    if (word === 'show') {
       await setHidden($, false)
       return { text: 'Bookmark shown.' }
     }
-    if (arg === 'clear') {
-      await clearEntry($)
+    if (word === 'clear') {
+      await saveEntry($, null)
       return { text: 'Bookmark note cleared for this chat.' }
+    }
+    if (word === 'parked') {
+      const now = await currentEntry($)
+      const parked = now === null ? [] : parkedOf(now)
+      return { text: parked.length === 0 ? 'Nothing is parked.' : `Parked:\n${parkedList(parked, await $.clock.now())}` }
+    }
+    if (word === 'resume') {
+      const ask = await resumeParked($, pickIndex(rest))
+      return { text: ask === null ? 'No parked goal with that number.' : `Back to: ${ask}` }
+    }
+    if (word === 'drop') {
+      const ask = await dropParked($, pickIndex(rest))
+      return { text: ask === null ? 'No parked goal with that number.' : `Dropped: ${ask}` }
     }
     return { text: fullText(await currentEntry($), await $.clock.now()) }
   })
@@ -302,38 +420,67 @@ export const register: Register = on => {
     if (shown === null) return next(e)
     const at = await $.clock.now()
     const when = shown.statusAt || shown.askAt
+    const parked = parkedOf(shown)
+    const top = parked[0]
 
     const { Box, Button, Text } = $.ui.resolve(e)
 
-    // Hidden: one quiet line with the way back.
+    // Hidden: one line, like the band's own folded line, still naming the goal.
     if (await read($, isHidden)) {
+      const goal = shown.ask === '' ? 'Bookmark' : `Working on: ${shown.ask}`
+      const count = parked.length === 0 ? '' : ` · ${parked.length} parked`
       return (
         <Box flexDirection="row" gap="sm">
-          <Text dimColor>▸ Bookmark</Text>
+          <Box flexShrink={1}>
+            <Text dimColor wrap="truncate-end">{`▸ ${goal}${count}`}</Text>
+          </Box>
           <Button key="bookmark-show" label="Show" onPress={() => setHidden($, false)} />
         </Box>
       )
     }
 
-    // Its own framed box at the top of the band, the whole note wrapped.
-    return (
-      <Box flexDirection="row" gap="sm" borderStyle="round" borderDimColor paddingX={1}>
-        <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-          <Box flexDirection="row">
-            <Text bold>Working on: </Text>
-            <Box flexGrow={1} flexShrink={1}>
-              <Text wrap="wrap">{shown.ask === '' ? NOTHING_YET : shown.ask}</Text>
-            </Box>
-          </Box>
-          <Box flexDirection="row">
-            <Text bold>Last update: </Text>
-            <Box flexGrow={1} flexShrink={1} flexDirection="column">
-              <Text wrap="wrap">{shown.status === '' ? NOTHING_YET : shown.status}</Text>
-              <Text dimColor>{ago(at - when)}</Text>
-            </Box>
+    const note = (
+      <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+        <Box flexDirection="row">
+          <Text bold>Working on: </Text>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text wrap="wrap">{shown.ask === '' ? NOTHING_YET : shown.ask}</Text>
           </Box>
         </Box>
-        <Button key="bookmark-hide" label="Hide" onPress={() => setHidden($, true)} />
+        <Box flexDirection="row">
+          <Text bold>Last update: </Text>
+          <Box flexGrow={1} flexShrink={1} flexDirection="column">
+            <Text wrap="wrap">{shown.status === '' ? NOTHING_YET : shown.status}</Text>
+            <Text dimColor>{ago(at - when)}</Text>
+          </Box>
+        </Box>
+      </Box>
+    )
+
+    // Its own framed box at the top of the band, the whole note wrapped, and
+    // the newest parked goal under it while there is one.
+    if (top === undefined) {
+      return (
+        <Box flexDirection="row" gap="sm" borderStyle="round" borderDimColor paddingX={1}>
+          {note}
+          <Button key="bookmark-hide" label="Hide" onPress={() => setHidden($, true)} />
+        </Box>
+      )
+    }
+
+    const more = parked.length > 1 ? ` · +${parked.length - 1} more` : ''
+    return (
+      <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
+        <Box flexDirection="row" gap="sm">
+          {note}
+          <Button key="bookmark-hide" label="Hide" onPress={() => setHidden($, true)} />
+        </Box>
+        <Box flexDirection="row" gap="sm">
+          <Box flexGrow={1} flexShrink={1}>
+            <Text dimColor wrap="wrap">{`Parked: ${top.ask} · ${ago(at - top.parkedAt)}${more}`}</Text>
+          </Box>
+          <Button key="bookmark-resume" label="Resume" onPress={() => resumeParked($, 0)} />
+        </Box>
       </Box>
     )
   })
