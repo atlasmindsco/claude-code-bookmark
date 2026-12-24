@@ -1,0 +1,11 @@
+{
+  "name": "claude-code-bookmark",
+  "owner": { "name": "Atlas Minds" },
+  "plugins": [
+    {
+      "name": "bookmark",
+      "source": "./",
+      "description": "Shows what this chat is working on and its last update above the prompt, with Hide and Show, so an old or resumed chat can be picked up without asking where things stand."
+    }
+  ]
+}
