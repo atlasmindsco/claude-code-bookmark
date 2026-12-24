@@ -219,26 +219,28 @@ async function setStatus($: EngineInterface, status: string): Promise<void> {
   await saveEntry($, { ...base, status, statusAt: await $.clock.now() })
 }
 
+/** The note, the parked goal at `index` and the others, or null when there is no such goal. */
+async function takeParked($: EngineInterface, index: number): Promise<{ base: Entry; pick: Parked; rest: Parked[] } | null> {
+  const base = await currentEntry($)
+  const parked = base === null ? [] : parkedOf(base)
+  const pick = parked[index]
+  if (base === null || pick === undefined) return null
+  return { base, pick, rest: parked.filter((_, i) => i !== index) }
+}
+
 /** The user picks a parked goal to work on: it swaps places with the current one. */
 async function resumeParked($: EngineInterface, index: number): Promise<string | null> {
-  const base = await currentEntry($)
-  if (base === null) return null
-  const parked = parkedOf(base)
-  const pick = parked[index]
-  if (pick === undefined) return null
-  const rest = parked.filter((_, i) => i !== index)
-  await saveEntry($, fromParked(pick, withCurrentParked(base, rest, await $.clock.now())))
-  return pick.ask
+  const taken = await takeParked($, index)
+  if (taken === null) return null
+  await saveEntry($, fromParked(taken.pick, withCurrentParked(taken.base, taken.rest, await $.clock.now())))
+  return taken.pick.ask
 }
 
 async function dropParked($: EngineInterface, index: number): Promise<string | null> {
-  const base = await currentEntry($)
-  if (base === null) return null
-  const parked = parkedOf(base)
-  const pick = parked[index]
-  if (pick === undefined) return null
-  await saveEntry($, { ...base, parked: parked.filter((_, i) => i !== index) })
-  return pick.ask
+  const taken = await takeParked($, index)
+  if (taken === null) return null
+  await saveEntry($, { ...taken.base, parked: taken.rest })
+  return taken.pick.ask
 }
 
 async function setHidden($: EngineInterface, hidden: boolean): Promise<void> {
